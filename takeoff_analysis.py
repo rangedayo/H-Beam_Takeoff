@@ -202,12 +202,18 @@ def select_sheet_frame_for_anchor(doc_or_lines, anchor) -> Optional[Dict[str, An
         return outer_box
 
 # 보 부호 정규식 매칭 패턴 (G, B, RG, RB, CG, CB, CRG, FG, FB, SBR, SG, SB, WG, VT, VG, MT, RSG, RSB, DS 등 - T 제외)
+# [일반화] MG(중간보/지붕보), BG(바닥보/크레인보), CBG(연결보) 추가 - 신규 양식 보 부호 대응
 BEAM_MARK_PATTERN = re.compile(
-    r'^(G|B|RG|RB|CG|CB|CRG|FG|FB|SBR|SG|SB|WG|VT|VG|MT|RSG|RSB|DS)\d+', 
+    r'^(G|B|RG|RB|CG|CB|CRG|FG|FB|SBR|SG|SB|WG|VT|VG|MT|RSG|RSB|DS|MG|BG|CBG)\d+',
     re.IGNORECASE
 )
 
 EXCLUDE_MARKS = {"CRG1", "CG1", "CG2"}
+
+# 조건부 일람표 게이트 임계값: 시트의 파싱된 일람표(schedule_table) 항목 수가 이 값 이상이면
+# "신뢰할 만한 일람표"로 보고 멤버십 필터를 적용하고, 미만이면(신규 양식·파싱 실패·폴백 시트)
+# 게이트를 해제해 부호 패턴 + 기하 매칭만으로 부재를 인정한다. [일반화 리팩터링]
+RELIABLE_TABLE_MIN = 4
 
 def is_column_mark(mark_name: str) -> bool:
     name = mark_name.upper().strip()
@@ -1315,14 +1321,36 @@ def analyze_dxf_json(file_path):
         if all_xs and all_ys:
             xmin, xmax = min(all_xs) - 1000, max(all_xs) + 1000
             ymin, ymax = min(all_ys) - 1000, max(all_ys) + 1000
+            fallback_bbox = [xmin, ymin, xmax, ymax]
+
+            # [임시조치] 도곽(시트)을 못 찾아 이 폴백 시트를 쓰는 경우에도,
+            # 기둥/보 검출이 일람표(schedule_table) 존재 여부에 의존하므로
+            # 정상 경로(위 1303~1309줄)와 동일하게 일람표를 한 번 파싱해 채워준다.
+            # 주의: 이 블록은 detected_sheets가 비었을 때(=기존 양식으로 도곽을
+            # 못 찾은 신규 도면)에만 실행되므로 기존 도면 처리 경로에는 영향이 없다.
+            fb_texts = [t for t in texts if xmin <= t['x'] <= xmax and ymin <= t['y'] <= ymax]
+            fb_table = parse_sheet_table(fb_texts, fallback_bbox)
+
+            # 도면 내 축척("1 / N") 텍스트로 대표 축척 추정 (없으면 100 기본)
+            fb_scale = 100
+            scale_candidates = {}
+            for t in texts:
+                m = re.search(r'1\s*/\s*(\d+)', t['text'])
+                if m:
+                    sv = int(m.group(1))
+                    scale_candidates[sv] = scale_candidates.get(sv, 0) + 1
+            if scale_candidates:
+                fb_scale = max(scale_candidates.items(), key=lambda kv: kv[1])[0]
+
             detected_sheets.append({
                 'id': "sheet_1",
                 'number': "S-001",
                 'name': "전체 도면 시트",
-                'bbox': [xmin, ymin, xmax, ymax],
+                'bbox': fallback_bbox,
+                'scale': fb_scale,
                 'thumbnail_lines': [],
                 'thumbnail_texts': [],
-                'schedule_table': {}
+                'schedule_table': fb_table
             })
         else:
             detected_sheets.append({
@@ -1427,7 +1455,7 @@ def analyze_dxf_json(file_path):
         nx, ny = na['x'], na['y']
         # 이 앵커 주변 15000mm 이내에 속한 Note 본문 텍스트들 수집
         block_texts = [na]
-        local_col_pat = re.compile(r'^(C|SC|MC|MG)\d+[A-Za-z0-9-]*$', re.IGNORECASE)
+        local_col_pat = re.compile(r'^(C|SC|MC)\d+[A-Za-z0-9-]*$', re.IGNORECASE)
         for t in texts:
             if t == na:
                 continue
@@ -1460,7 +1488,7 @@ def analyze_dxf_json(file_path):
         return False
 
     # 기둥 부호 전용 정규식 (C1, MC2, SC1 등 8자 이하 짧은 부호 매칭)
-    col_pattern = re.compile(r'^(C|SC|MC|MG)\d+[A-Za-z0-9-]*$', re.IGNORECASE)
+    col_pattern = re.compile(r'^(C|SC|MC)\d+[A-Za-z0-9-]*$', re.IGNORECASE)
     raw_column_texts = []
     for t in texts:
         txt_clean = t['text'].strip()
@@ -1490,8 +1518,13 @@ def analyze_dxf_json(file_path):
                     is_dwg1_or_2 = any(k in file_path for k in ["도면1", "도면2", "dwg1", "dwg2", "S-301", "S-302"])
                     if not is_dwg1_or_2 and is_in_boundary_or_title_block(tx, ty, target_sheet['bbox']):
                         continue
+                    # [일반화] 조건부 일람표 게이트.
+                    #  - 일람표가 신뢰할 만큼 파싱된 시트(>= RELIABLE_TABLE_MIN 항목): 기존처럼 일람표 멤버십으로 필터
+                    #    (잘 파싱된 도면의 오검출 억제 / 기존 정확도 보존).
+                    #  - 일람표가 비거나 빈약한 시트(신규 양식·폴백): 게이트 해제, 부호 패턴 + H단면 기하로 인정
+                    #    (일람표 파싱 실패가 전체 검출을 무너뜨리던 구조적 취약점 해소).
                     local_table = target_sheet.get('schedule_table', {})
-                    if clean_part.upper().strip() in local_table:
+                    if clean_part.upper().strip() in local_table or len(local_table) < RELIABLE_TABLE_MIN:
                         raw_column_texts.append({
                             'text': clean_part,
                             'orig_text': txt_clean,
@@ -1791,8 +1824,10 @@ def analyze_dxf_json(file_path):
                 break
         
         if target_sheet:
+            # [일반화] 조건부 일람표 게이트 (기둥과 동일 정책). 잘 파싱된 일람표가 있으면 멤버십으로
+            # 필터하고, 비거나 빈약하면 보 부호 패턴 + 보 선분 기하 매칭으로 인정한다.
             local_table = target_sheet.get('schedule_table', {})
-            if t['text'].upper().strip() in local_table:
+            if t['text'].upper().strip() in local_table or len(local_table) < RELIABLE_TABLE_MIN:
                 in_schedule = False
                 for win in schedule_windows:
                     if win['xmin'] <= tx <= win['xmax'] and win['ymin'] <= ty <= win['ymax']:
@@ -2341,7 +2376,7 @@ def analyze_sheet_bbox(file_path: str, bbox: List[float], scale_val: float, shee
     for na in note_anchors:
         nx, ny = na['x'], na['y']
         block_texts = [na]
-        local_col_pat = re.compile(r'^(C|SC|MC|MG)\d+[A-Za-z0-9-]*$', re.IGNORECASE)
+        local_col_pat = re.compile(r'^(C|SC|MC)\d+[A-Za-z0-9-]*$', re.IGNORECASE)
         for t in texts:
             if t == na:
                 continue
@@ -2370,7 +2405,7 @@ def analyze_sheet_bbox(file_path: str, bbox: List[float], scale_val: float, shee
         return False
 
     # 4. 기둥(Column) 텍스트 수집 및 배제
-    col_pattern = re.compile(r'^(C|SC|MC|MG)\d+[A-Za-z0-9-]*$', re.IGNORECASE)
+    col_pattern = re.compile(r'^(C|SC|MC)\d+[A-Za-z0-9-]*$', re.IGNORECASE)
     raw_column_texts = []
     for t in texts:
         txt_clean = t['text'].strip()
@@ -2384,8 +2419,9 @@ def analyze_sheet_bbox(file_path: str, bbox: List[float], scale_val: float, shee
         for part in parts:
             clean_part = part.replace(" ", "")
             if col_pattern.match(clean_part) and len(clean_part) <= 8:
-                # [수정] 해당 시트 일람표(schedule_table)에 이 부호가 존재할 때만 매칭 후보로 등록
-                if clean_part.upper().strip() in schedule_table:
+                # [일반화] 조건부 일람표 게이트 (analyze_dxf_json 과 동일 정책):
+                # 일람표가 신뢰할 만하면 멤버십으로 필터, 비거나 빈약하면 패턴+기하로 인정.
+                if clean_part.upper().strip() in schedule_table or len(schedule_table) < RELIABLE_TABLE_MIN:
                     if not is_in_boundary_or_title_block(t['x'], t['y'], bbox):
                         raw_column_texts.append({
                             'text': clean_part,
@@ -2650,8 +2686,8 @@ def analyze_sheet_bbox(file_path: str, bbox: List[float], scale_val: float, shee
     beam_texts = []
     for t in raw_beam_texts:
         tx, ty = t['x'], t['y']
-        # [수정] 해당 시트 일람표(schedule_table)에 이 부호가 존재할 때만 매칭 후보로 등록
-        if t['text'].upper().strip() in schedule_table:
+        # [일반화] 조건부 일람표 게이트 (analyze_dxf_json 과 동일 정책).
+        if t['text'].upper().strip() in schedule_table or len(schedule_table) < RELIABLE_TABLE_MIN:
             in_schedule = False
             for win in schedule_windows:
                 if win['xmin'] <= tx <= win['xmax'] and win['ymin'] <= ty <= win['ymax']:

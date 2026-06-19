@@ -29,6 +29,16 @@ output/*
 !output/.gitkeep
 *.pdf
 
+# Regression test local sample paths (machine-specific, points to confidential drawings)
+tests/sample_paths.json
+
+# 정답 데이터(외부공유금지 도면에서 산출) - 공개 레포에 올리지 않고 로컬에서만 보관/공유한다.
+# 회귀 테스트는 이 파일들이 있으면 정확도 검증, 없으면 skip 한다.
+도면_H빔수v2.xlsx
+*_H빔수*.xlsx
+tests/ground_truth.json
+tests/golden_baseline.json
+
 # IDE & Editors
 .vscode/
 .idea/

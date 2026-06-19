@@ -71,8 +71,15 @@ def _detected_counts(name: str) -> dict:
     if name not in _cache:
         result = analyze_dxf_json(str(path))
         assert "error" not in result, f"{name} 분석 오류: {result.get('error')}"
+        # 적산 비대상(보조 뷰) 시트의 부재는 합산에서 제외 — 비구도/입면도 등은 평면도에
+        # 이미 계상한 부재를 다른 방향에서 재차 그린 중복이다(takeoff_analysis.is_takeoff_sheet).
+        non_takeoff = {
+            s["id"] for s in result.get("sheets", []) if not s.get("in_takeoff", True)
+        }
         counts: dict = {}
         for item in result.get("columns", []) + result.get("beams", []):
+            if item.get("sheet_id") in non_takeoff:
+                continue
             mk = _norm(item.get("text", ""))
             if mk and _in_scope(mk):
                 counts[mk] = counts.get(mk, 0) + 1

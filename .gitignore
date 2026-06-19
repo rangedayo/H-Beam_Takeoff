@@ -39,6 +39,19 @@ tests/sample_paths.json
 tests/ground_truth.json
 tests/golden_baseline.json
 
+# AI 에이전트 로컬 설정/기억 (각 PC 로컬 전용 - 공개 레포에 올리지 않는다)
+.claude/
+
+# 서버 실행 로그 (로컬 임시)
+_srv_out.log
+_srv_err.log
+
+# 작업 요약 문서 (기밀 정답지 기반 정확도 수치 포함 - 외부공유금지, 내부 공유용)
+작업요약_*.md
+
+# 내부 문서/데모 절차서 보관소 (기밀 도면·정확도 수치 기반 - 외부공유금지, 로컬 전용)
+archive/
+
 # IDE & Editors
 .vscode/
 .idea/

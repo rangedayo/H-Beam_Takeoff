@@ -215,6 +215,16 @@ EXCLUDE_MARKS = {"CRG1", "CG1", "CG2"}
 # 게이트를 해제해 부호 패턴 + 기하 매칭만으로 부재를 인정한다. [일반화 리팩터링]
 RELIABLE_TABLE_MIN = 4
 
+# 적산 비대상(보조 뷰) 시트 키워드. 골구도(축열 골조도)·입면도·측면도·단면도(횡·종 포함)·
+# 외면도 등은 평면도·골조도에 이미 계상한 부재를 다른 방향에서 다시 그린 뷰라 적산 합계에서
+# 중복으로 잡힌다(예: 도면1의 Y01·Y03 '골구도'가 지붕 평면도의 VG1·WG1 보를 재차 그림).
+# 검출/마킹은 그대로 두되 시트를 in_takeoff=False 로 표시해 적산 합산에서만 제외한다.
+NON_TAKEOFF_SHEET_KEYWORDS = ("골구도", "입면도", "측면도", "단면도", "외면도")
+
+def is_takeoff_sheet(name: str) -> bool:
+    n = (name or "").replace(" ", "")
+    return not any(k in n for k in NON_TAKEOFF_SHEET_KEYWORDS)
+
 def is_column_mark(mark_name: str) -> bool:
     name = mark_name.upper().strip()
     if name in ["SCALE", "SPEC"]:
@@ -227,6 +237,10 @@ def is_column_mark(mark_name: str) -> bool:
 
 def is_beam_mark(mark_name: str) -> bool:
     name = mark_name.upper().strip()
+    # 적산 범위 밖 부호(EXCLUDE_MARKS, 예: CRG1=지붕틀 보강보)는 보로 인정하지 않는다.
+    # 기존엔 일람표 파싱에서만 걸러져 본문 검출에는 그대로 잡히던 누락을 바로잡음.
+    if name in EXCLUDE_MARKS:
+        return False
     if BEAM_MARK_PATTERN.match(name) and not name.startswith("SBR"):
         return True
     return False
@@ -1514,10 +1528,12 @@ def analyze_dxf_json(file_path):
                         target_sheet = s
                         break
                 if target_sheet:
-                    # 도면1, 2에서는 외곽 기둥이 배제되지 않도록 우회 처리
-                    is_dwg1_or_2 = any(k in file_path for k in ["도면1", "도면2", "dwg1", "dwg2", "S-301", "S-302"])
-                    if not is_dwg1_or_2 and is_in_boundary_or_title_block(tx, ty, target_sheet['bbox']):
-                        continue
+                    # [일반화] 컬럼은 부호 패턴 + 인접 I/H단면 기하매칭으로만 인정한다.
+                    # title-block 경계 휴리스틱(is_in_boundary_or_title_block)은 컬럼 경로에서
+                    # 제거: 기하매칭이 이미 과검을 막는 실질 가드이고, 경계 배제는 도곽 가장자리에
+                    # 붙은 실제 기둥까지 떨궈내는 해악 + 파일명 부분문자열(is_dwg1_or_2) 의존이라는
+                    # 취약점이 있었다(예: "도면14"가 "도면1"에 부분일치해 우회되던 문제).
+                    # 일람표/Note 윈도우 배제는 그대로 유지된다.
                     # [일반화] 조건부 일람표 게이트.
                     #  - 일람표가 신뢰할 만큼 파싱된 시트(>= RELIABLE_TABLE_MIN 항목): 기존처럼 일람표 멤버십으로 필터
                     #    (잘 파싱된 도면의 오검출 억제 / 기존 정확도 보존).
@@ -1630,16 +1646,12 @@ def analyze_dxf_json(file_path):
                         in_schedule = True
                         break
                 
+                # 클러스터가 어느 시트에도 속하지 않으면 배제. title-block 경계 배제는
+                # 컬럼 경로에서 제거(위 raw 수집부 주석 참고): 기하매칭이 실질 가드다.
                 sh_id = get_sheet_id(avg_x, avg_y)
                 if not sh_id:
                     in_schedule = True
-                else:
-                    sh_obj = next((s for s in detected_sheets if s['id'] == sh_id), None)
-                    # 도면1, 2에서는 외곽 기둥이 배제되지 않도록 우회 처리
-                    is_dwg1_or_2 = any(k in file_path for k in ["도면1", "도면2", "dwg1", "dwg2", "S-301", "S-302"])
-                    if not is_dwg1_or_2 and sh_obj and is_in_boundary_or_title_block(avg_x, avg_y, sh_obj['bbox']):
-                        in_schedule = True
-                        
+
                 if not in_schedule:
                     line_columns.append({
                         'cx': avg_x,
@@ -2180,6 +2192,10 @@ def analyze_dxf_json(file_path):
                 'is_height_text': True
             })
 
+    # 적산 비대상(보조 뷰) 시트 표시 — 검출은 유지하되 적산 합산에서 제외(중복 방지).
+    for s in detected_sheets:
+        s['in_takeoff'] = is_takeoff_sheet(s.get('name', ''))
+
     return {
         'sheets': detected_sheets,
         'columns': columns,
@@ -2421,14 +2437,15 @@ def analyze_sheet_bbox(file_path: str, bbox: List[float], scale_val: float, shee
             if col_pattern.match(clean_part) and len(clean_part) <= 8:
                 # [일반화] 조건부 일람표 게이트 (analyze_dxf_json 과 동일 정책):
                 # 일람표가 신뢰할 만하면 멤버십으로 필터, 비거나 빈약하면 패턴+기하로 인정.
+                # title-block 경계 배제는 컬럼 경로에서 제거(analyze_dxf_json 과 동일):
+                # 기하매칭이 실질 과검 가드이며, 경계 배제는 가장자리 실제 기둥을 떨궈냈다.
                 if clean_part.upper().strip() in schedule_table or len(schedule_table) < RELIABLE_TABLE_MIN:
-                    if not is_in_boundary_or_title_block(t['x'], t['y'], bbox):
-                        raw_column_texts.append({
-                            'text': clean_part,
-                            'orig_text': txt_clean,
-                            'x': t['x'],
-                            'y': t['y']
-                        })
+                    raw_column_texts.append({
+                        'text': clean_part,
+                        'orig_text': txt_clean,
+                        'x': t['x'],
+                        'y': t['y']
+                    })
 
     x_groups = []
     for t in raw_column_texts:
@@ -2521,9 +2538,9 @@ def analyze_sheet_bbox(file_path: str, bbox: List[float], scale_val: float, shee
                         in_schedule = True
                         break
                         
+                # title-block 경계 배제는 컬럼 경로에서 제거(analyze_dxf_json 과 동일).
                 if not in_schedule:
-                    if not is_in_boundary_or_title_block(avg_x, avg_y, bbox):
-                        line_columns.append({'cx': avg_x, 'cy': avg_y})
+                    line_columns.append({'cx': avg_x, 'cy': avg_y})
 
     # 6. 기둥 매칭
     columns_result = []
@@ -2595,17 +2612,17 @@ def analyze_sheet_bbox(file_path: str, bbox: List[float], scale_val: float, shee
                     in_exclude_zone = True
                     break
             
+            # title-block 경계 배제는 컬럼 경로에서 제거(analyze_dxf_json 매칭부와 동일).
             if not in_exclude_zone:
-                if not is_in_boundary_or_title_block(cx_val, cy_val, bbox):
-                    columns_result.append({
-                        'id': f"col_{col_id}",
-                        'text': col_txt['text'],
-                        'cx': cx_val,
-                        'cy': cy_val,
-                        'sheet_id': sheet_id,
-                        'height': 0
-                    })
-                    col_id += 1
+                columns_result.append({
+                    'id': f"col_{col_id}",
+                    'text': col_txt['text'],
+                    'cx': cx_val,
+                    'cy': cy_val,
+                    'sheet_id': sheet_id,
+                    'height': 0
+                })
+                col_id += 1
                 if matched_type == 'poly':
                     used_polys.add(matched_idx)
                 elif matched_type == 'line':

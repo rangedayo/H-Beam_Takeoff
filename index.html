@@ -1153,6 +1153,11 @@
                         </div>
                     </div>
 
+                    <div id="detail-takeoff-exclude-badge" style="display:none; margin:8px 0; padding:8px 12px; background:rgba(120,120,120,0.15); border:1px solid rgba(160,160,160,0.4); border-radius:6px; font-size:12px; color:#cbd5e1;">
+                        🚫 <b>적산 제외 시트 (보조 뷰)</b><br>
+                        <span style="font-size:11px; color:var(--text-muted);">골구도·입면도·단면도 등은 평면도에 이미 계상된 부재를 다른 방향에서 다시 그린 뷰입니다. 중복 방지를 위해 최종 적산 합계에서 제외됩니다(검출 표시는 유지).</span>
+                    </div>
+
                     <div class="scale-control">
                         <label for="detail-scale-input">도면 축척 (Scale)</label>
                         <div class="scale-control-input">
@@ -1952,7 +1957,13 @@
                 ctx.fillStyle = "rgba(6, 182, 212, 0.05)";
                 ctx.fillRect(b[0], b[1], sheetW, sheetH);
             }
-            
+
+            // 적산 비대상(보조 뷰) 시트는 회색으로 흐리게 덮어 구분 (검출 마킹은 그대로 표시)
+            if (sheet.in_takeoff === false) {
+                ctx.fillStyle = "rgba(100, 116, 139, 0.22)";
+                ctx.fillRect(b[0], b[1], sheetW, sheetH);
+            }
+
             if (selectedSheet && selectedSheet.id === sheet.id) {
                 ctx.strokeStyle = "var(--color-orange)";
                 ctx.lineWidth = 3 / overviewState.zoom;
@@ -2037,11 +2048,14 @@
             const textY = -(b[3] - sheetH * 0.08);
             
             const displayNum = sheet.number || "";
-            const displayName = sheet.name || "";
-            
+            const displayName = (sheet.in_takeoff === false ? "🚫 " : "") + (sheet.name || "");
+
             // 번호와 이름을 위아래 두 줄로 렌더링
             ctx.fillText(displayNum, textX, textY);
             ctx.fillText(displayName, textX, textY + fontSize * 1.3);
+            if (sheet.in_takeoff === false) {
+                ctx.fillText("(적산 제외)", textX, textY + fontSize * 2.6);
+            }
             
             ctx.restore();
 
@@ -2134,6 +2148,12 @@
         document.getElementById('detail-sheet-number').innerText = sheet.number || "-";
         document.getElementById('detail-sheet-name').innerText = sheet.name;
         document.getElementById('detail-scale-input').value = sheet.scale || 150;
+
+        // 적산 비대상(보조 뷰) 시트 안내 배지 토글 (서버 분석의 in_takeoff 플래그 기반)
+        const excludeBadge = document.getElementById('detail-takeoff-exclude-badge');
+        if (excludeBadge) {
+            excludeBadge.style.display = (sheet.in_takeoff === false) ? 'block' : 'none';
+        }
         
         const job = sheet.job || "";
         const radioBtns = document.getElementsByName('job-select');
@@ -3890,12 +3910,18 @@
             return;
         }
         
-        const approvedSheets = sheets.filter(s => s.approved);
+        // 적산 비대상(보조 뷰) 시트는 승인됐더라도 최종 합산에서 제외 — 골구도/입면도 등은
+        // 평면도에 이미 계상된 부재의 중복뷰라 이중 계상 방지(서버 분석의 in_takeoff 플래그).
+        const approvedSheets = sheets.filter(s => s.approved && s.in_takeoff !== false);
+        const excludedApprovedCount = sheets.filter(s => s.approved && s.in_takeoff === false).length;
         if (approvedSheets.length === 0) {
-            showToast('승인 완료된 시트가 없습니다. 최소 한 개 이상의 시트를 검증하고 승인 완료를 해주세요.');
+            showToast('승인 완료된 적산 대상 시트가 없습니다. 최소 한 개 이상의 시트를 검증하고 승인 완료를 해주세요.');
             return;
         }
-        
+        if (excludedApprovedCount > 0) {
+            showToast(`보조 뷰(적산 제외) 시트 ${excludedApprovedCount}개는 중복 방지를 위해 합산에서 제외했습니다.`);
+        }
+
         const approvedSheetIds = new Set(approvedSheets.map(s => s.id));
         const approvedColumns = columns.filter(c => approvedSheetIds.has(c.sheet_id));
         const approvedBeams = beams.filter(b => approvedSheetIds.has(b.sheet_id));
